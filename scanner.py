@@ -1,10 +1,10 @@
 import os
+import stat
 import hashlib
 import shutil
 import json
 import logging
 from pathlib import Path
-from datetime import datetime
 from collections import defaultdict
 
 AUDIO_EXTENSIONS = {'.mp3', '.flac', '.wav', '.m4a', '.ogg', '.wma',
@@ -12,7 +12,7 @@ AUDIO_EXTENSIONS = {'.mp3', '.flac', '.wav', '.m4a', '.ogg', '.wma',
 
 BACKUP_DIR = Path.home() / "MusicDuplicateBackup"
 CACHE_FILE = Path.home() / ".music_scanner_cache.json"
-LOG_FILE = Path.home() / "music_scanner.log"
+LOG_FILE    = Path.home() / "music_scanner.log"
 
 logging.basicConfig(
     filename=LOG_FILE,
@@ -20,6 +20,65 @@ logging.basicConfig(
     format='%(asctime)s - %(levelname)s - %(message)s'
 )
 
+
+# ── Security helpers ─────────────────────────────────────────────────────────
+
+def resolve_safe_path(user_input):
+    """
+    Resolve a user-supplied path to an absolute, real path.
+    Rejects symlinks at the top level and ensures the path exists as a directory.
+    Returns a Path or None on failure.
+    """
+    try:
+        p = Path(user_input.strip()).expanduser()
+        # Resolve without following symlinks first, then check
+        p_abs = p.absolute()
+        if p_abs.is_symlink():
+            print(f"  [!] Symlink directories are not allowed: {p_abs}")
+            logging.warning(f"Rejected symlink path: {p_abs}")
+            return None
+        real = p_abs.resolve()
+        if not real.exists():
+            print(f"  [!] Directory not found: {real}")
+            return None
+        if not real.is_dir():
+            print(f"  [!] Not a directory: {real}")
+            return None
+        return real
+    except Exception as e:
+        print(f"  [!] Invalid path: {e}")
+        return None
+
+
+def is_safe_file(path):
+    """
+    Return True only if path is a regular file (not a symlink, device, etc.).
+    Prevents symlink-based attacks inside scanned directories.
+    """
+    try:
+        return path.exists() and not path.is_symlink() and path.is_file()
+    except Exception:
+        return False
+
+
+def safe_filename(name):
+    """Strip path separators and null bytes from a filename component."""
+    # Remove null bytes, path separators, and leading dots/spaces
+    name = name.replace('\x00', '')
+    for ch in ('/', '\\', '..'):
+        name = name.replace(ch, '_')
+    return name.strip('. ') or '_'
+
+
+def secure_config_file(filepath):
+    """Set config file to owner-read/write only (600) on supported platforms."""
+    try:
+        os.chmod(filepath, stat.S_IRUSR | stat.S_IWUSR)
+    except Exception:
+        pass  # Windows may not support all chmod modes; fail silently
+
+
+# ── Hashing ──────────────────────────────────────────────────────────────────
 
 def get_file_hash(filepath, quick=False):
     """Hash a file. quick=True only reads first 64KB for speed."""
@@ -36,15 +95,13 @@ def get_file_hash(filepath, quick=False):
         return None
 
 
+# ── Scanning ─────────────────────────────────────────────────────────────────
+
 def scan_directory(directory):
-    """Scan a directory recursively and return all audio files."""
+    """Scan a directory recursively and return all real (non-symlink) audio files."""
     audio_files = []
-    directory = Path(directory)
-    if not directory.exists():
-        print(f"  [!] Directory not found: {directory}")
-        return audio_files
     for path in directory.rglob('*'):
-        if path.is_file() and path.suffix.lower() in AUDIO_EXTENSIONS:
+        if is_safe_file(path) and path.suffix.lower() in AUDIO_EXTENSIONS:
             audio_files.append(path)
     return audio_files
 
@@ -54,14 +111,12 @@ def find_duplicates(files):
     print(f"\n  Hashing {len(files)} files...", end='', flush=True)
     hash_groups = defaultdict(list)
 
-    # Quick-hash first to reduce full-hash work
     quick_groups = defaultdict(list)
     for f in files:
         qh = get_file_hash(f, quick=True)
         if qh:
             quick_groups[qh].append(f)
 
-    # Full hash only for files sharing a quick hash
     for qh, group in quick_groups.items():
         if len(group) < 2:
             continue
@@ -71,20 +126,27 @@ def find_duplicates(files):
                 hash_groups[fh].append(f)
 
     print(" done.")
-    duplicates = {h: paths for h, paths in hash_groups.items() if len(paths) > 1}
-    return duplicates
+    return {h: paths for h, paths in hash_groups.items() if len(paths) > 1}
 
+
+# ── Backup & Delete ──────────────────────────────────────────────────────────
 
 def backup_and_delete(file_path):
-    """Move a file to the backup directory before deleting."""
+    """Move a file to the backup directory."""
     try:
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-        dest = BACKUP_DIR / file_path.name
-        # Avoid name collisions in backup
+        safe_name = safe_filename(file_path.name)
+        dest = BACKUP_DIR / safe_name
         counter = 1
+        stem = Path(safe_name).stem
+        suffix = Path(safe_name).suffix
         while dest.exists():
-            dest = BACKUP_DIR / f"{file_path.stem}_{counter}{file_path.suffix}"
+            dest = BACKUP_DIR / f"{stem}_{counter}{suffix}"
             counter += 1
+        # Final check: dest must still be inside BACKUP_DIR
+        if not str(dest.resolve()).startswith(str(BACKUP_DIR.resolve())):
+            logging.error(f"Path traversal blocked for: {file_path}")
+            return False
         shutil.move(str(file_path), str(dest))
         logging.info(f"Moved duplicate to backup: {file_path} -> {dest}")
         return True
@@ -92,6 +154,8 @@ def backup_and_delete(file_path):
         logging.error(f"Failed to backup {file_path}: {e}")
         return False
 
+
+# ── Helpers ──────────────────────────────────────────────────────────────────
 
 def format_size(bytes_val):
     for unit in ['B', 'KB', 'MB', 'GB']:
@@ -101,15 +165,19 @@ def format_size(bytes_val):
     return f"{bytes_val:.1f} TB"
 
 
-# ── Menu functions ──────────────────────────────────────────────────────────
+# ── Menu functions ────────────────────────────────────────────────────────────
 
 def menu_scan():
     print("\n─────────────────────────────────────")
     print("  SCAN FOR DUPLICATES")
     print("─────────────────────────────────────")
-    directory = input("  Enter directory to scan (e.g. C:/Users/you/Music): ").strip()
-    if not directory:
+    raw = input("  Enter directory to scan (e.g. C:/Users/you/Music): ").strip()
+    if not raw:
         print("  No directory entered.")
+        return None
+
+    directory = resolve_safe_path(raw)
+    if not directory:
         return None
 
     print(f"\n  Scanning '{directory}' for audio files...")
@@ -129,7 +197,7 @@ def menu_scan():
     print(f"\n  Found {len(duplicates)} duplicate group(s):\n")
     for i, (hash_val, paths) in enumerate(duplicates.items(), 1):
         sizes = [p.stat().st_size for p in paths if p.exists()]
-        wasted = sum(sizes[1:])  # All but the first are "wasted"
+        wasted = sum(sizes[1:])
         total_wasted += wasted
         print(f"  Group {i}: {len(paths)} copies  (wasting {format_size(wasted)})")
         for j, p in enumerate(paths):
@@ -161,7 +229,7 @@ def menu_delete(duplicates):
     moved = 0
     failed = 0
     for hash_val, paths in duplicates.items():
-        for dup in paths[1:]:  # Keep paths[0], remove the rest
+        for dup in paths[1:]:
             if backup_and_delete(dup):
                 moved += 1
             else:
@@ -191,7 +259,7 @@ def menu_view_backup():
 
 def main():
     print("\n╔══════════════════════════════════════╗")
-    print("║     MUSIC DUPLICATE SCANNER  v1.0   ║")
+    print("║     MUSIC DUPLICATE SCANNER  v1.1   ║")
     print("╚══════════════════════════════════════╝")
 
     duplicates = None
